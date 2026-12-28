@@ -29,8 +29,16 @@ class Config:
     
     # 响应配置
     MAX_TOKENS = int(os.getenv("MAX_TOKENS", 500))
+    IMAGE_MAX_TOKENS = int(os.getenv("IMAGE_MAX_TOKENS", 4096))
+    RETRY_MAX_TOKENS = int(os.getenv("RETRY_MAX_TOKENS", 8192))
+    TOKEN_PARAMETER = os.getenv("TOKEN_PARAMETER", "auto").strip()
+    if TOKEN_PARAMETER not in ("auto", "max_tokens", "max_completion_tokens"):
+        raise ValueError("TOKEN_PARAMETER 配置无效")
+    if min(MAX_TOKENS, IMAGE_MAX_TOKENS) <= 0 or RETRY_MAX_TOKENS < 0:
+        raise ValueError("首次调用的 token 上限必须为正数，重试上限不能为负数")
     TEMPERATURE = float(os.getenv("TEMPERATURE", 0.7))
     
     # 缓存配置
     ENABLE_CACHE = os.getenv("ENABLE_CACHE", "True").lower() == "true"
+    ENABLE_IMAGE_CACHE = os.getenv("ENABLE_IMAGE_CACHE", "False").lower() == "true"
     CACHE_EXPIRATION = int(os.getenv("CACHE_EXPIRATION", 86400))  # 默认缓存24小时

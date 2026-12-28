@@ -5,16 +5,20 @@ EduBrain AI - 智能题库系统
 作者：Lynn
 版本：1.1.0
 """
-from flask import Flask, request, jsonify, make_response, render_template
+from flask import Flask, request, jsonify, render_template
 from flask_cors import CORS
-import os
+import re
 import time
 import logging
 import openai
-import json
+from urllib.parse import urlsplit
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from datetime import datetime
 
 from config import Config
+from image_questions import (
+    image_cache_key, image_prompt, images_from_request, map_choices, option_text,
+)
 from utils import SimpleCache, format_answer_for_ocs, parse_question_and_options, extract_answer
 
 # 配置日志
@@ -27,6 +31,9 @@ logger = logging.getLogger('ai_answer_service')
 # 初始化应用
 app = Flask(__name__)
 CORS(app)  # 启用CORS支持
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
+# 默认访问日志包含 GET 查询串，可能带有题干和访问令牌。
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 # 初始化缓存
 cache = SimpleCache(Config.CACHE_EXPIRATION) if Config.ENABLE_CACHE else None
@@ -55,122 +62,143 @@ def verify_access_token(request):
             return False
     return True
 
+def request_answer(prompt, has_images, mapped):
+    """仅对空答案或截断结果追加一次有预算上限的调用。"""
+    instructions = (
+        "请先准确转录题干与各选项中的图文，注意上下标、括号、符号和末尾因子，"
+        "独立计算并逐项核对完整表达式。图片编号仅标示图片，不代表选项。"
+        if has_images else ""
+    )
+    instructions += (
+        "只返回选项字母，多选用#分隔。"
+        if mapped else
+        "请直接回答答案，不要解释。选择题只回答选项内容，多选用#分隔。"
+        "判断题只回答正确或错误，填空题直接给出答案，多个空用#分隔。"
+    )
+    model = Config.OPENAI_MODEL
+    reasoning = model.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+    parameter = Config.TOKEN_PARAMETER
+    if parameter == "auto":
+        official = urlsplit(Config.OPENAI_API_BASE).hostname == "api.openai.com"
+        parameter = "max_completion_tokens" if reasoning or (official and has_images) else "max_tokens"
+    messages = [
+        {"role": "system", "content": instructions},
+        {"role": "user", "content": prompt},
+    ]
+    budget = Config.IMAGE_MAX_TOKENS if has_images else Config.MAX_TOKENS
+    limits = [budget]
+    if Config.RETRY_MAX_TOKENS > budget:
+        limits.append(min(2 * budget, Config.RETRY_MAX_TOKENS))
+    for limit in limits:
+        response = client.chat.completions.create(
+            model=model,
+            temperature=1 if reasoning else Config.TEMPERATURE,
+            messages=messages,
+            **{parameter: limit}
+        )
+        choice = response.choices[0]
+        finish = getattr(choice, "finish_reason", None)
+        if getattr(choice.message, "refusal", None) or finish not in (None, "stop", "length"):
+            return None
+        answer = (choice.message.content or "").strip()
+        if answer and finish != "length":
+            return answer
+    return None
+
+
+def cacheable_image_answer(answer, question_type, mapping):
+    """仅保留已匹配的简短选项和判断，不保存链接、凭证或任意模型文本。"""
+    if question_type == "judgement":
+        return answer.lower() in {"正确", "错误", "对", "错", "true", "false", "√", "×"}
+    if not mapping or question_type not in ("single", "multiple"):
+        return False
+    return all(re.fullmatch(r"[A-Z]|[一-鿿]{1,12}", item) for item in answer.split("#"))
+
+
 @app.route('/api/search', methods=['GET', 'POST'])
 def search():
-    """
-    处理OCS发送的搜索请求，使用OpenAI API生成答案
-    GET请求: 从URL参数获取问题
-    POST请求: 从请求体获取问题
-    
-    参数:
-        title: 问题内容
-        type: 问题类型 (single-单选, multiple-多选, judgement-判断, completion-填空)
-        options: 选项内容
-        
-    返回:
-        成功: {'code': 1, 'question': '问题', 'answer': 'AI生成的答案'}
-        失败: {'code': 0, 'msg': '错误信息'}
-    """
-    start_time = time.time()
-    
-    # 验证访问令牌（如果配置了的话）
+    """支持原有文本请求及内嵌图片的 OCS 图文请求。"""
     if not verify_access_token(request):
-        return jsonify({
-            'code': 0,
-            'msg': '无效的访问令牌'
-        }), 403
-    
+        return jsonify(code=0, msg="无效的访问令牌"), 403
+
     try:
-        # 根据请求方法获取问题内容
-        if request.method == 'GET':
-            question = request.args.get('title', '')
-            question_type = request.args.get('type', '')
-            options = request.args.get('options', '')
-        else:  # POST
-            content_type = request.headers.get('Content-Type', '')
-            
-            if 'application/json' in content_type:
-                data = request.get_json()
-                question = data.get('title', '')
-                question_type = data.get('type', '')
-                options = data.get('options', '')
-            else:
-                # 处理表单数据
-                question = request.form.get('title', '')
-                question_type = request.form.get('type', '')
-                options = request.form.get('options', '')
-        
-        # 记录接收到的问题
-        logger.info(f"接收到问题: '{question[:50]}...' (类型: {question_type})")
-        
-        # 如果没有提供问题，返回错误
-        if not question:
-            logger.warning("未提供问题内容")
-            return jsonify({
-                'code': 0,
-                'msg': '未提供问题内容'
-            })
-        
-        # 检查缓存中是否有此问题的答案
-        if Config.ENABLE_CACHE:
-            cached_answer = cache.get(question, question_type, options)
-            if cached_answer:
-                logger.info(f"从缓存获取答案 (耗时: {time.time() - start_time:.2f}秒)")
-                return jsonify(format_answer_for_ocs(question, cached_answer))
-        
-        # 构建发送给OpenAI的提示
-        prompt = parse_question_and_options(question, options, question_type)
-        
-        # 调用OpenAI API
-        response = client.chat.completions.create(
-            model=Config.OPENAI_MODEL,
-            temperature=Config.TEMPERATURE,
-            max_tokens=Config.MAX_TOKENS,
-            messages=[
-                {"role": "system", "content": "你是一个专业的考试答题助手。请直接回答答案，不要解释。选择题只回答选项的内容(如：地球)；多选题用#号分隔答案,只回答选项的内容(如中国#世界#地球)；判断题只回答: 正确/对/true/√ 或 错误/错/false/×；填空题直接给出答案。"},
-                {"role": "user", "content": prompt}
-            ]
+        data = request.args if request.method == "GET" else (
+            request.get_json() if request.is_json else request.form
         )
-        
-        # 获取AI生成的答案
-        ai_answer = response.choices[0].message.content.strip()
-        
-        # 处理答案格式
-        processed_answer = extract_answer(ai_answer, question_type)
-        
-        # 保存到缓存
-        if Config.ENABLE_CACHE:
-            cache.set(question, processed_answer, question_type, options)
-        
-        # 保存问答记录
-        current_time = datetime.now()
-        qa_records.append({
-            'time': current_time.strftime('%Y-%m-%d %H:%M:%S'),
-            'timestamp': current_time.isoformat(),
-            'question': question,
-            'type': question_type,
-            'options': options,
-            'answer': processed_answer
-        })
-        if len(qa_records) > MAX_RECORDS:
-            qa_records.pop(0)
-        
-        # 记录处理时间
-        process_time = time.time() - start_time
-        logger.info(f"问题处理完成 (耗时: {process_time:.2f}秒)")
-        
-        # 返回符合OCS格式的响应
-        return jsonify(format_answer_for_ocs(question, processed_answer))
-    
-    except Exception as e:
-        # 记录异常
-        logger.error(f"处理问题时发生错误: {str(e)}", exc_info=True)
-        
-        # 捕获所有异常并返回错误信息
-        return jsonify({
-            'code': 0,
-            'msg': f'发生错误: {str(e)}'
-        })
+        if not isinstance(data, dict):
+            return jsonify(code=0, msg="请求格式无效")
+        images = images_from_request(data)
+        question = data.get("title", "")
+        question_type = data.get("type", "")
+        options = option_text(data.get("options", ""))
+        title = data.get("suggestion_title") or question
+        labels = option_text(data.get("suggestion_options") or options)
+        if not all(isinstance(x, str) for x in (question, question_type, title)):
+            return jsonify(code=0, msg="题干或题型格式无效")
+        if not images:
+            title, labels = question or title, options or labels
+        if not title.strip():
+            if not images:
+                return jsonify(code=0, msg="未提供问题内容")
+            title = "请根据图片作答"
+        question = question or title
+    except RequestEntityTooLarge:
+        return jsonify(code=0, msg="请求过大"), 413
+    except (BadRequest, ValueError):
+        return jsonify(code=0, msg="请求格式或图片数据无效")
+
+    try:
+        use_cache = Config.ENABLE_CACHE and cache is not None and (
+            not images or Config.ENABLE_IMAGE_CACHE
+        )
+        key = (title, question_type, labels)
+        if use_cache:
+            if images:
+                key = (image_cache_key(title, labels, question_type, images, options, Config.OPENAI_MODEL),)
+            cached_answer = cache.get(*key)
+            if cached_answer:
+                return jsonify(format_answer_for_ocs(question, cached_answer))
+
+        mapping = []
+        if images:
+            prompt, mapping = image_prompt(title, labels, question_type, images, options)
+        else:
+            prompt = parse_question_and_options(title, labels, question_type)
+        ai_answer = request_answer(prompt, bool(images), bool(mapping))
+        if not ai_answer:
+            return jsonify(code=0, msg="模型没有返回完整答案")
+        answer = (
+            map_choices(ai_answer, mapping, question_type)
+            if mapping else extract_answer(ai_answer, question_type)
+        )
+        if not answer.strip(" #\t\r\n"):
+            return jsonify(code=0, msg="未获得有效答案")
+        if use_cache and (not images or cacheable_image_answer(answer, question_type, mapping)):
+            cache.set(key[0], answer, *key[1:])
+
+        # 保留普通文本题面板记录，跳过图片题及含临时链接或凭据的文本。
+        if not images and not any(
+            re.search(r"(?i)https?://|data:image/|sk-[a-z0-9_-]+|(?:token|api[_-]?key)\s*[:=]", field)
+            for field in (question, question_type, options, answer)
+        ):
+            now = datetime.now()
+            qa_records.append({
+                "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "timestamp": now.isoformat(),
+                "question": question,
+                "type": question_type,
+                "options": options,
+                "answer": answer,
+            })
+            if len(qa_records) > MAX_RECORDS:
+                qa_records.pop(0)
+        return jsonify(format_answer_for_ocs(question, answer))
+    except ValueError:
+        return jsonify(code=0, msg="图片或选项格式无效")
+    except Exception as exc:
+        logger.error("答题请求失败: %s", type(exc).__name__)
+        return jsonify(code=0, msg="答题请求失败，请检查模型和服务配置")
+
 
 @app.route('/api/health', methods=['GET'])
 def health_check():
