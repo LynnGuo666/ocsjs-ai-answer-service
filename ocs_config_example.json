@@ -9,8 +9,15 @@
     "data": {
       "title": "${title}",
       "type": "${type}",
-      "options": "${options}"
+      "options": "${options}",
+      "suggestion_title": "${suggestion_title}",
+      "suggestion_options": "${suggestion_options}",
+      "images": "${images}"
     },
-    "handler": "return (res)=> res.code === 1 && res.answer ? [res.question, res.answer] : undefined"
+    "handler": "return (res) => res && res.code === 1 && typeof res.answer === 'string' && res.answer.trim() ? [res.question, res.answer] : undefined",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "responseType": "json"
   }
 ]
